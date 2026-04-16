@@ -1,0 +1,10 @@
+build/
+out/
+.vs/
+.vscode/
+.idea/
+*.user
+*.swp
+*.swo
+.DS_Store
+imu_*.csv
