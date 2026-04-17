@@ -12,10 +12,12 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "Compass.h"
 #include "IMUSensor.h"
 #include "Renderer.h"
 #include "SerialPort.h"
@@ -81,6 +83,7 @@ void applyDarkTheme() {
 struct AppState {
     IMUSensor sensor;
     Renderer  renderer;
+    Compass   compass;
 
     std::vector<std::string> ports;
     int  selectedPort = -1;
@@ -95,11 +98,47 @@ struct AppState {
 
     glm::vec3 latestEuler{0.0f};
 
+    // Model loading — the path input is on the UI thread, but drag-and-drop
+    // arrives via a GLFW callback, so protect the pending slot with a mutex.
+    char       modelPathInput[512] = "";
+    std::mutex pendingModelMutex;
+    std::string pendingModelPath;
+    std::string modelError;
+
 #ifdef IMU3D_HAVE_GEOCODER
     Geocoder    geocoder;
     std::string geoStatus = "No lookup yet";
 #endif
 };
+
+void queueModelLoad(AppState& app, const std::string& path) {
+    std::lock_guard<std::mutex> lock(app.pendingModelMutex);
+    app.pendingModelPath = path;
+}
+
+void drainPendingModel(AppState& app) {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(app.pendingModelMutex);
+        if (app.pendingModelPath.empty()) return;
+        path = std::move(app.pendingModelPath);
+        app.pendingModelPath.clear();
+    }
+    std::string err;
+    if (app.renderer.load_model(path, err)) {
+        app.modelError.clear();
+        std::snprintf(app.modelPathInput, sizeof(app.modelPathInput),
+                      "%s", path.c_str());
+    } else {
+        app.modelError = err.empty() ? "failed to load model" : err;
+    }
+}
+
+void glfwDropCallback(GLFWwindow* win, int count, const char** paths) {
+    auto* app = static_cast<AppState*>(glfwGetWindowUserPointer(win));
+    if (!app || count < 1 || !paths) return;
+    queueModelLoad(*app, paths[0]);
+}
 
 void refreshPorts(AppState& app) {
     app.ports = SerialPort::enumeratePorts();
@@ -335,6 +374,42 @@ void drawLocationPanel(AppState& app) {
 #endif
 }
 
+void drawModelPanel(AppState& app) {
+    ImGui::TextUnformatted("3D model");
+    ImGui::Separator();
+
+    if (app.renderer.has_model()) {
+        ImGui::Text("Loaded: %s", app.renderer.model_name().c_str());
+    } else {
+        ImGui::TextDisabled("Showing default cube");
+    }
+
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    bool submitted = ImGui::InputTextWithHint(
+        "##modelpath", "Path to .glb or .gltf",
+        app.modelPathInput, IM_ARRAYSIZE(app.modelPathInput),
+        ImGuiInputTextFlags_EnterReturnsTrue);
+
+    if (ImGui::Button("Load", ImVec2(-FLT_MIN, 0)) || submitted) {
+        if (app.modelPathInput[0] != '\0') {
+            queueModelLoad(app, app.modelPathInput);
+        }
+    }
+    if (app.renderer.has_model()) {
+        if (ImGui::Button("Reset to cube", ImVec2(-FLT_MIN, 0))) {
+            app.renderer.clear_model();
+            app.modelError.clear();
+        }
+    }
+
+    if (!app.modelError.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                           "%s", app.modelError.c_str());
+    } else {
+        ImGui::TextDisabled("Tip: drag a .glb onto the window.");
+    }
+}
+
 void drawOrientationPanel(AppState& app) {
     ImGui::TextUnformatted("Orientation");
     ImGui::Separator();
@@ -344,6 +419,160 @@ void drawOrientationPanel(AppState& app) {
     float ox, oy, oz;
     app.sensor.getAngleOffsets(ox, oy, oz);
     ImGui::TextDisabled("Offsets: %.1f  %.1f  %.1f", ox, oy, oz);
+}
+
+void drawCompassRose(float heading, float diameter) {
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float  pad    = 8.0f;
+    const float  radius = (diameter - 2.0f * pad) * 0.5f;
+    const ImVec2 center(origin.x + diameter * 0.5f,
+                        origin.y + diameter * 0.5f);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 bg        = IM_COL32(24, 28, 36, 255);
+    const ImU32 ring      = IM_COL32(130, 150, 180, 255);
+    const ImU32 tickMajor = IM_COL32(200, 210, 230, 255);
+    const ImU32 tickMinor = IM_COL32(110, 120, 140, 255);
+    const ImU32 textCol   = IM_COL32(235, 240, 250, 255);
+    const ImU32 needleN   = IM_COL32(230,  80,  80, 255);
+    const ImU32 needleS   = IM_COL32(210, 215, 225, 255);
+    const ImU32 pointer   = IM_COL32(255, 200,  80, 255);
+
+    dl->AddCircleFilled(center, radius + 2.0f, bg, 64);
+    dl->AddCircle(center, radius, ring, 64, 1.5f);
+
+    const float headingRad = heading * 3.14159265358979f / 180.0f;
+
+    // Ticks every 15°; cardinals labelled.
+    for (int i = 0; i < 24; ++i) {
+        const float angleDeg = static_cast<float>(i) * 15.0f;
+        const float a = (angleDeg - heading) * 3.14159265358979f / 180.0f
+                      - 3.14159265358979f * 0.5f;  // 0° at top
+        const float ca = std::cos(a), sa = std::sin(a);
+        const bool major = (i % 6) == 0;  // N/E/S/W
+        const float inner = radius * (major ? 0.82f : 0.90f);
+        const float outer = radius * 0.98f;
+        ImVec2 p0(center.x + ca * inner, center.y + sa * inner);
+        ImVec2 p1(center.x + ca * outer, center.y + sa * outer);
+        dl->AddLine(p0, p1, major ? tickMajor : tickMinor, major ? 2.0f : 1.0f);
+
+        if (major) {
+            static const char* kLabels[4] = {"N", "E", "S", "W"};
+            const char* lbl = kLabels[(i / 6) & 3];
+            const float labR = radius * 0.68f;
+            ImVec2 lp(center.x + ca * labR, center.y + sa * labR);
+            ImVec2 ts = ImGui::CalcTextSize(lbl);
+            dl->AddText(ImVec2(lp.x - ts.x * 0.5f, lp.y - ts.y * 0.5f),
+                        (i == 0) ? needleN : textCol, lbl);
+        }
+    }
+
+    // Rotating needle points toward the current heading (i.e. toward N of the
+    // world, which sits at angle -heading relative to screen).
+    const float a = -headingRad - 3.14159265358979f * 0.5f;
+    const float ca = std::cos(a), sa = std::sin(a);
+    const ImVec2 tipN (center.x + ca * radius * 0.60f,
+                       center.y + sa * radius * 0.60f);
+    const ImVec2 tipS (center.x - ca * radius * 0.60f,
+                       center.y - sa * radius * 0.60f);
+    const ImVec2 sideL(center.x + (-sa) * radius * 0.10f,
+                       center.y + ( ca) * radius * 0.10f);
+    const ImVec2 sideR(center.x - (-sa) * radius * 0.10f,
+                       center.y - ( ca) * radius * 0.10f);
+    dl->AddTriangleFilled(tipN, sideL, sideR, needleN);
+    dl->AddTriangleFilled(tipS, sideL, sideR, needleS);
+    dl->AddCircleFilled(center, radius * 0.06f, IM_COL32(40, 44, 54, 255), 20);
+
+    // Fixed pointer at top showing which way the device is facing.
+    ImVec2 pTop(center.x, center.y - radius - 4.0f);
+    ImVec2 pL  (center.x - 6.0f, center.y - radius + 8.0f);
+    ImVec2 pR  (center.x + 6.0f, center.y - radius + 8.0f);
+    dl->AddTriangleFilled(pTop, pL, pR, pointer);
+
+    ImGui::Dummy(ImVec2(diameter, diameter));
+}
+
+void drawCompassPanel(AppState& app) {
+    ImGui::TextUnformatted("Compass");
+    ImGui::Separator();
+
+    auto snap = app.sensor.latest();
+    app.compass.update(snap);
+
+    const bool ready = app.compass.has_reading();
+    const float heading = ready ? app.compass.heading() : 0.0f;
+
+    if (ready) {
+        ImGui::PushFont(nullptr);
+        ImGui::Text("%6.2f°  %s", heading, app.compass.cardinal());
+        ImGui::PopFont();
+    } else {
+        ImGui::TextDisabled("(waiting for magnetometer / angle data)");
+    }
+
+    drawCompassRose(heading, 220.0f);
+
+    // Source selector.
+    int srcIdx = app.compass.source() == Compass::Source::Magnetometer ? 0 : 1;
+    const char* kSources[2] = {
+        "Magnetometer (tilt-comp)",
+        "IMU yaw (fused)",
+    };
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::BeginCombo("##compassSource", kSources[srcIdx])) {
+        for (int i = 0; i < 2; ++i) {
+            bool selected = (srcIdx == i);
+            if (ImGui::Selectable(kSources[i], selected)) {
+                app.compass.set_source(i == 0 ? Compass::Source::Magnetometer
+                                              : Compass::Source::ImuYaw);
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    // Declination control.
+    float decl = app.compass.declination();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::DragFloat("##declination", &decl, 0.05f, -30.0f, 30.0f,
+                         "Declination: %.2f° (+E / -W)")) {
+        app.compass.set_declination(decl);
+    }
+
+    // Smoothing control.
+    float sm = app.compass.smoothing();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##smoothing", &sm, 0.02f, 1.0f,
+                           "Smoothing α: %.2f")) {
+        app.compass.set_smoothing(sm);
+    }
+
+    // Calibration.
+    const bool calibrating = app.compass.calibrating();
+    if (!calibrating) {
+        if (ImGui::Button("Start calibration", ImVec2(-FLT_MIN, 0))) {
+            app.compass.start_calibration();
+        }
+    } else {
+        if (ImGui::Button("Stop calibration", ImVec2(-FLT_MIN, 0))) {
+            app.compass.stop_calibration();
+        }
+    }
+
+    if (calibrating) {
+        glm::vec3 ext = app.compass.extent();
+        ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1),
+                           "Rotate the sensor through all 3 axes in a "
+                           "figure-8 — %d samples collected",
+                           app.compass.calibration_samples());
+        ImGui::TextDisabled("Spread  X=%.1f  Y=%.1f  Z=%.1f", ext.x, ext.y, ext.z);
+    } else if (app.compass.calibrated()) {
+        glm::vec3 b = app.compass.bias();
+        ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.45f, 1),
+                           "Calibrated   bias=(%.1f, %.1f, %.1f)", b.x, b.y, b.z);
+        if (ImGui::SmallButton("Reset calibration")) app.compass.reset_calibration();
+    } else {
+        ImGui::TextDisabled("Uncalibrated — readings may be biased.");
+    }
 }
 
 }  // namespace
@@ -387,6 +616,8 @@ int main() {
     ImGui_ImplOpenGL3_Init("#version 330 core");
 
     AppState app;
+    glfwSetWindowUserPointer(window, &app);
+    glfwSetDropCallback(window, glfwDropCallback);
     refreshPorts(app);
     for (int i = 0; i < kBaudCount; ++i) {
         if (kBaudChoices[i] == kDefaultBaud) { app.selectedBaud = i; break; }
@@ -407,6 +638,7 @@ int main() {
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
+        drainPendingModel(app);
 
         // Rolling frame-rate metric for the stats panel.
         double now = glfwGetTime();
@@ -436,6 +668,8 @@ int main() {
         ImGui::Dummy(ImVec2(0, 6));
         drawStatsPanel(app);
         ImGui::Dummy(ImVec2(0, 6));
+        drawModelPanel(app);
+        ImGui::Dummy(ImVec2(0, 6));
         drawOrientationPanel(app);
         ImGui::Dummy(ImVec2(0, 6));
         drawRecordingPanel(app);
@@ -443,6 +677,8 @@ int main() {
         drawSensorPanel(app.sensor.latest());
         ImGui::Dummy(ImVec2(0, 6));
         drawGpsPanel(app.sensor.latest());
+        ImGui::Dummy(ImVec2(0, 6));
+        drawCompassPanel(app);
         ImGui::Dummy(ImVec2(0, 6));
         drawLocationPanel(app);
         ImGui::EndChild();

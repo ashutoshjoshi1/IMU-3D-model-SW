@@ -9,7 +9,8 @@ a serial port (9600 baud by default), streams its telemetry, and drives a live
 - Native serial I/O on Windows, macOS, and Linux (no external runtime deps)
 - Background reader thread with checksum-validated 11-byte frame parser
   (packet types 0x51 / 0x52 / 0x53 / 0x54)
-- Live OpenGL 3.3 viewport rendering a cube and RGB axis triad
+- Live OpenGL 3.3 viewport rendering a cube (or any user-loaded `.glb` /
+  `.gltf` mesh) and RGB axis triad
 - Euler angles → quaternion → model matrix (no gimbal surprises near ±90°)
 - Port scan, baud select, connect / disconnect
 - CSV recording (adds GPS columns to the original Python schema)
@@ -61,18 +62,30 @@ build\bin\Release\imu3d.exe
 CMakeLists.txt          # FetchContent wiring + targets
 src/
   main.cpp              # GLFW + ImGui shell, panels, render loop
-  Renderer.{h,cpp}      # Offscreen FBO, cube + axes, shader program
+  Renderer.{h,cpp}      # Offscreen FBO, cube + axes + model, shader program
+  ModelLoader.{h,cpp}   # glTF/GLB scene graph → vertex/index buffers
   IMUSensor.{h,cpp}     # Reader thread, JY901 frame parser, CSV writer
   SerialPort.{h,cpp}    # Cross-platform serial wrapper (Win32 + POSIX)
 imu_sensor.py           # Original Python reference implementation
 ```
 
-## Swapping the cube for a real model
-The cube lives in `Renderer::buildCube()`. To drop in a mesh later:
-- Replace `buildCubeVertices()` with an OBJ/GLTF loader (e.g. `tinyobjloader`).
-- Keep the vertex layout (`position` + `color`/`normal`) or extend the shader.
-- The orientation math in `Renderer::render()` already consumes Euler angles in
-  degrees, so the new mesh will follow the IMU without further changes.
+## Loading a custom 3D model
+The app ships with a default colored cube, but any binary-glTF (`.glb`) or
+text glTF (`.gltf`) file can be dropped in at runtime:
+
+- **Drag and drop** a `.glb` or `.gltf` file onto the window, **or**
+- Paste its path into the **3D model** panel and press **Load** / Enter.
+- Use **Reset to cube** to return to the default mesh.
+
+The loader flattens the default scene's node graph into a single vertex / index
+buffer, bakes node transforms into world-space positions, and normalizes the
+bounds so any mesh fits the viewport. Missing vertex normals are synthesized
+from triangle faces; missing vertex colors fall back to the primitive's PBR
+`baseColorFactor`. Textures are intentionally skipped — this is a visualizer
+for orientation, not a full PBR renderer.
+
+The IMU rotation is applied on top of that normalization, so the loaded mesh
+tracks the sensor exactly the way the cube does.
 
 ## Troubleshooting
 

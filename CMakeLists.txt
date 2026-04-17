@@ -52,6 +52,21 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(glad)
 glad_add_library(glad_gl_core_33 REPRODUCIBLE API gl:core=3.3)
 
+# ---------- tinygltf (GLB / glTF loader) ----------
+set(TINYGLTF_HEADER_ONLY          OFF CACHE INTERNAL "" FORCE)
+set(TINYGLTF_INSTALL              OFF CACHE INTERNAL "" FORCE)
+set(TINYGLTF_BUILD_LOADER_EXAMPLE OFF CACHE INTERNAL "" FORCE)
+set(TINYGLTF_BUILD_GL_EXAMPLES    OFF CACHE INTERNAL "" FORCE)
+set(TINYGLTF_BUILD_VALIDATOR_EXAMPLE OFF CACHE INTERNAL "" FORCE)
+set(TINYGLTF_BUILD_BUILDER_EXAMPLE   OFF CACHE INTERNAL "" FORCE)
+FetchContent_Declare(
+    tinygltf
+    GIT_REPOSITORY https://github.com/syoyo/tinygltf.git
+    GIT_TAG        v2.9.3
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(tinygltf)
+
 # ---------- Dear ImGui ----------
 FetchContent_Declare(
     imgui
@@ -101,6 +116,8 @@ set(IMU3D_SOURCES
     src/SerialPort.cpp
     src/IMUSensor.cpp
     src/Renderer.cpp
+    src/ModelLoader.cpp
+    src/Compass.cpp
 )
 if(CURL_FOUND)
     list(APPEND IMU3D_SOURCES src/Geocoder.cpp)
@@ -113,6 +130,7 @@ target_link_libraries(imu3d PRIVATE
     glm::glm
     glad_gl_core_33
     imgui
+    tinygltf
 )
 if(CURL_FOUND)
     target_link_libraries(imu3d PRIVATE CURL::libcurl nlohmann_json::nlohmann_json)

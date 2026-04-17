@@ -4,9 +4,10 @@
 
 #include <glm/glm.hpp>
 
-// Renders a textured/shaded cube and an RGB axis triad inside an offscreen
-// framebuffer. The application binds the resulting color texture into an
-// ImGui image panel so the 3D view lives alongside the sensor dashboard.
+// Renders either the built-in cube or a user-loaded glTF/GLB mesh plus an
+// RGB axis triad, writes the result into an offscreen FBO, and returns the
+// color attachment id so the application can blit it into an ImGui image
+// panel.
 class Renderer {
 public:
     Renderer();
@@ -18,37 +19,51 @@ public:
     bool init(std::string& err);
     void shutdown();
 
-    // Resize internal framebuffer if the target size changed.
     void resize(int width, int height);
 
+    // Load a .glb or .gltf and switch the viewport to render it. Call
+    // clear_model() to return to the default cube.
+    bool load_model(const std::string& path, std::string& err);
+    void clear_model();
+    bool has_model() const { return model_index_count_ > 0; }
+    const std::string& model_name() const { return model_name_; }
+
     // Draw one frame using `eulerDeg` = (roll X, pitch Y, yaw Z) in degrees.
-    // Returns the OpenGL texture id for the rendered color attachment.
     unsigned int render(const glm::vec3& eulerDeg);
 
     int width()  const { return width_;  }
     int height() const { return height_; }
 
 private:
-    bool buildProgram(std::string& err);
-    bool buildCube();
-    bool buildAxes();
-    bool buildFramebuffer(std::string& err);
+    bool build_program(std::string& err);
+    bool build_cube();
+    bool build_axes();
+    bool build_framebuffer(std::string& err);
 
-    unsigned int program_ = 0;
-    int          uMvp_    = -1;
-    int          uUseVertexColor_ = -1;
+    unsigned int program_        = 0;
+    int          u_mvp_          = -1;
+    int          u_normal_matrix_ = -1;
+    int          u_unlit_        = -1;
 
-    unsigned int cubeVao_ = 0;
-    unsigned int cubeVbo_ = 0;
-    int          cubeVertexCount_ = 0;
+    unsigned int cube_vao_ = 0;
+    unsigned int cube_vbo_ = 0;
+    int          cube_vertex_count_ = 0;
 
-    unsigned int axisVao_ = 0;
-    unsigned int axisVbo_ = 0;
-    int          axisVertexCount_ = 0;
+    unsigned int axis_vao_ = 0;
+    unsigned int axis_vbo_ = 0;
+    int          axis_vertex_count_ = 0;
 
-    unsigned int fbo_      = 0;
-    unsigned int colorTex_ = 0;
-    unsigned int depthRbo_ = 0;
+    unsigned int model_vao_ = 0;
+    unsigned int model_vbo_ = 0;
+    unsigned int model_ebo_ = 0;
+    int          model_index_count_ = 0;
+    glm::vec3    model_center_{0.0f};
+    float        model_scale_ = 1.0f;
+    std::string  model_name_;
+
+    unsigned int fbo_       = 0;
+    unsigned int color_tex_ = 0;
+    unsigned int depth_rbo_ = 0;
     int          width_  = 0;
     int          height_ = 0;
 };
