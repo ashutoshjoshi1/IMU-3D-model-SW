@@ -37,6 +37,7 @@ public:
     bool calibrated()  const { return calibrated_; }
     int  calibration_samples() const { return calibSamples_; }
     glm::vec3 bias()   const { return bias_; }
+    glm::vec3 scale()  const { return scale_; }
     glm::vec3 extent() const { return magMax_ - magMin_; }
 
     // Magnetic declination in degrees (+E / -W). Added to magnetic heading to
@@ -45,7 +46,9 @@ public:
     void  set_declination(float deg) { declinationDeg_ = deg; }
     float declination() const { return declinationDeg_; }
 
-    // EMA smoothing α ∈ (0, 1]. Smaller = smoother / laggier.
+    // EMA smoothing α ∈ (0, 1]. Smaller = smoother / laggier. The engine
+    // automatically boosts responsiveness when a large heading change is
+    // detected, so a small α remains snappy on fast turns.
     void  set_smoothing(float alpha);
     float smoothing() const { return alpha_; }
 
@@ -57,17 +60,24 @@ private:
 
     Source source_ = Source::Magnetometer;
 
-    // Hard-iron state.
+    // Hard- and soft-iron state. `scale_` is the per-axis gain that rescales
+    // each axis of the hard-iron-corrected mag vector so all three axes trace
+    // out a sphere of the same radius (an approximation of a full ellipsoid
+    // fit that covers the common case cheaply).
     glm::vec3 magMin_{ 0.0f};
     glm::vec3 magMax_{ 0.0f};
     glm::vec3 bias_{  0.0f};
+    glm::vec3 scale_{ 1.0f};
     bool      calibrating_ = false;
     bool      calibrated_  = false;
     int       calibSamples_ = 0;
 
-    // Declination + smoothing.
+    // Declination + smoothing. alpha_ is the steady-state rate; alphaFast_
+    // takes over when the incoming sample deviates from the smoothed heading
+    // by more than kSnapThresholdDeg so the needle doesn't lag on fast turns.
     float declinationDeg_ = 0.0f;
-    float alpha_          = 0.20f;
+    float alpha_          = 0.30f;
+    float alphaFast_      = 0.65f;
 
     // EMA carrier tracked as sin/cos to avoid angle wrap-around near 0°/360°.
     float sinEma_     = 0.0f;

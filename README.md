@@ -93,5 +93,3 @@ tracks the sensor exactly the way the cube does.
   FTDI) is installed and the device enumerates under `/dev/cu.usbserial-*`.
 - **`Permission denied` on Linux** — add your user to the `dialout` group or
   `chmod` the device node.
-- **Cube is frozen** — confirm the JY901 is configured to output the angle
-  frame (0x53). In WitMotion's config tool enable at least the Angle packet.

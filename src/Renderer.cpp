@@ -9,6 +9,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <vector>
@@ -327,7 +328,21 @@ void Renderer::clear_model() {
     model_name_.clear();
 }
 
-unsigned int Renderer::render(const glm::vec3& eulerDeg) {
+unsigned int Renderer::render(const glm::quat& targetQuat, float dt) {
+    // Frame-rate-independent exponential SLERP toward the target orientation.
+    // alpha = 1 - exp(-dt/tau) gives a smooth approach that is independent of
+    // frame rate. A 25ms tau at 60fps produces alpha≈0.49, which is very
+    // responsive while still filtering out per-sample IMU jitter.
+    const float alpha = (dt > 0.0f && smoothTau_ > 0.0f)
+                        ? 1.0f - std::exp(-dt / smoothTau_)
+                        : 1.0f;
+    const glm::quat tgt = glm::normalize(targetQuat);
+    // Ensure we take the shortest arc (dot < 0 means >180° apart).
+    const glm::quat adjusted = (glm::dot(currentQuat_, tgt) < 0.0f) ? -tgt : tgt;
+    currentQuat_ = glm::normalize(glm::slerp(currentQuat_, adjusted, alpha));
+
+    glm::mat4 rot = glm::mat4_cast(currentQuat_);
+
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glViewport(0, 0, width_, height_);
     glEnable(GL_DEPTH_TEST);
@@ -339,11 +354,6 @@ unsigned int Renderer::render(const glm::vec3& eulerDeg) {
     glm::mat4 view = glm::lookAt(glm::vec3(2.4f, 1.8f, 3.2f),
                                  glm::vec3(0.0f),
                                  glm::vec3(0.0f, 1.0f, 0.0f));
-
-    glm::quat q = glm::quat(glm::vec3(glm::radians(eulerDeg.x),
-                                      glm::radians(eulerDeg.y),
-                                      glm::radians(eulerDeg.z)));
-    glm::mat4 rot = glm::mat4_cast(q);
 
     glUseProgram(program_);
 

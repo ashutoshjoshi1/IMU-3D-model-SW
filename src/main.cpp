@@ -6,12 +6,15 @@
 #include <imgui_impl_opengl3.h>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -33,6 +36,15 @@ constexpr int kInitialHeight = 760;
 constexpr int kDefaultBaud   = 9600;
 constexpr int kBaudChoices[] = {9600, 19200, 38400, 57600, 115200, 230400};
 constexpr int kBaudCount     = sizeof(kBaudChoices) / sizeof(kBaudChoices[0]);
+
+// Preferred models tried in order when the app boots. The first file that
+// exists is auto-loaded so the viewport opens on the assembly instead of the
+// placeholder cube.
+const char* kDefaultModelCandidates[] = {
+    "1s_assembly_decoded.glb",
+    "1s_assembly.gltf",
+    "sun_tracker.glb",
+};
 
 std::string defaultCsvPath() {
     std::time_t t = std::time(nullptr);
@@ -80,6 +92,46 @@ void applyDarkTheme() {
     c[ImGuiCol_Separator]       = ImVec4(0.20f, 0.22f, 0.28f, 1.00f);
 }
 
+// Converts WitMotion Euler angles to an OpenGL quaternion with correct
+// coordinate-system mapping.
+//
+// WitMotion uses a Z-up right-handed frame:
+//   angZ = yaw   (rotation around gravity / UP axis   = WitMotion +Z)
+//   angY = pitch (rotation around forward axis         = WitMotion +Y)
+//   angX = roll  (rotation around right axis           = WitMotion +X)
+//
+// OpenGL uses a Y-up right-handed frame:
+//   +Y = up,  +X = right,  −Z = into screen (forward)
+//
+// Mapping:  WitMotion Z(up)      → OpenGL  Y  (yaw  drives vertical-axis turn)
+//           WitMotion Y(forward) → OpenGL −Z  (pitch drives forward-tilt)
+//           WitMotion X(right)   → OpenGL  X  (roll  unchanged)
+//
+// `invertRoll/Pitch/Yaw` flip individual axes for head sensor mounts where
+// the IMU is physically oriented differently from the default.
+inline glm::quat witMotionQuat(float angX, float angY, float angZ,
+                               bool invertRoll  = false,
+                               bool invertPitch = false,
+                               bool invertYaw   = false) {
+    const float rx = (invertRoll  ? -angX : angX);
+    const float ry = (invertPitch ? -angY : angY);
+    const float rz = (invertYaw   ? -angZ : angZ);
+
+    // Extrinsic order: yaw first, then pitch, then roll (matches WitMotion ZYX).
+    const glm::quat qYaw   = glm::angleAxis(glm::radians( rz), glm::vec3( 0,  1,  0)); // angZ → Y
+    const glm::quat qPitch = glm::angleAxis(glm::radians(-ry), glm::vec3( 0,  0,  1)); // angY → −Z
+    const glm::quat qRoll  = glm::angleAxis(glm::radians( rx), glm::vec3( 1,  0,  0)); // angX → X
+    return glm::normalize(qYaw * qPitch * qRoll);
+}
+
+struct HeadSensorCfg {
+    bool enabled     = false; // toggle head-tracking mode
+    bool invertRoll  = false; // flip roll if IMU mounted sideways
+    bool invertPitch = false; // flip pitch if IMU mounted upside-down
+    bool invertYaw   = false; // flip yaw if IMU faces opposite direction
+    float smoothTau  = 0.020f; // tighter (faster) smoothing for head tracking
+};
+
 struct AppState {
     IMUSensor sensor;
     Renderer  renderer;
@@ -92,11 +144,15 @@ struct AppState {
     std::string lastError;
     std::string recordPath;
 
-    uint64_t lastFrameCount = 0;
-    double   lastFrameTime  = 0.0;
-    double   framesPerSec   = 0.0;
+    uint64_t lastFrameCount  = 0;
+    double   lastFrameTime   = 0.0;
+    double   lastRenderTime  = 0.0; // used for SLERP dt
+    double   framesPerSec    = 0.0;
 
     glm::vec3 latestEuler{0.0f};
+    glm::quat targetQuat{1.0f, 0.0f, 0.0f, 0.0f};
+
+    HeadSensorCfg headCfg;
 
     // Model loading — the path input is on the UI thread, but drag-and-drop
     // arrives via a GLFW callback, so protect the pending slot with a mutex.
@@ -114,6 +170,28 @@ struct AppState {
 void queueModelLoad(AppState& app, const std::string& path) {
     std::lock_guard<std::mutex> lock(app.pendingModelMutex);
     app.pendingModelPath = path;
+}
+
+// Return the first existing default model path, or empty. Searches the
+// current working directory and the executable directory so the default
+// load works both from an IDE run and from a packaged binary.
+std::string findDefaultModel(const std::filesystem::path& exeDir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> roots;
+    roots.push_back(fs::current_path(ec));
+    if (!exeDir.empty()) {
+        roots.push_back(exeDir);
+        roots.push_back(exeDir.parent_path());
+    }
+    for (const auto& root : roots) {
+        if (root.empty()) continue;
+        for (const char* name : kDefaultModelCandidates) {
+            fs::path p = root / name;
+            if (fs::exists(p, ec) && !ec) return p.string();
+        }
+    }
+    return {};
 }
 
 void drainPendingModel(AppState& app) {
@@ -413,12 +491,45 @@ void drawModelPanel(AppState& app) {
 void drawOrientationPanel(AppState& app) {
     ImGui::TextUnformatted("Orientation");
     ImGui::Separator();
+
     if (ImGui::Button("Zero orientation", ImVec2(-FLT_MIN, 0))) {
         app.sensor.zeroAngles();
+        app.renderer.reset_orientation();
     }
     float ox, oy, oz;
     app.sensor.getAngleOffsets(ox, oy, oz);
     ImGui::TextDisabled("Offsets: %.1f  %.1f  %.1f", ox, oy, oz);
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextUnformatted("Smoothing");
+
+    float tau = app.renderer.smooth_tau();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##tau", &tau, 0.005f, 0.150f, "Tau: %.3fs")) {
+        app.renderer.set_smooth_tau(tau);
+    }
+    ImGui::TextDisabled("Lower = faster response. 0.02s for head, 0.05s for device.");
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    HeadSensorCfg& h = app.headCfg;
+    bool changed = false;
+    changed |= ImGui::Checkbox("Head Sensor Mode (Pandora)", &h.enabled);
+    if (h.enabled) {
+        ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.95f, 1.0f),
+                           "Head tracking active");
+        ImGui::TextDisabled("Flip axes if model moves opposite to your head:");
+        changed |= ImGui::Checkbox("Invert Roll  (tilt)", &h.invertRoll);
+        changed |= ImGui::Checkbox("Invert Pitch (nod)",  &h.invertPitch);
+        changed |= ImGui::Checkbox("Invert Yaw   (turn)", &h.invertYaw);
+
+        if (changed) {
+            // Apply tighter smoothing when head mode is activated.
+            app.renderer.set_smooth_tau(0.020f);
+        }
+    }
 }
 
 void drawCompassRose(float heading, float diameter) {
@@ -577,7 +688,7 @@ void drawCompassPanel(AppState& app) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     glfwSetErrorCallback(glfwErrorCallback);
     if (!glfwInit()) {
         std::fprintf(stderr, "Failed to initialize GLFW\n");
@@ -634,7 +745,24 @@ int main() {
         return 1;
     }
 
-    app.lastFrameTime = glfwGetTime();
+    app.lastFrameTime  = glfwGetTime();
+    app.lastRenderTime = app.lastFrameTime;
+
+    // Auto-load the default assembly model so the viewport doesn't start on
+    // the placeholder cube. The real load happens through drainPendingModel
+    // on the first frame once the GL context is fully primed.
+    {
+        std::filesystem::path exeDir;
+        if (argc > 0 && argv && argv[0]) {
+            std::error_code ec;
+            exeDir = std::filesystem::absolute(argv[0], ec).parent_path();
+            if (ec) exeDir.clear();
+        }
+        std::string defaultModel = findDefaultModel(exeDir);
+        if (!defaultModel.empty()) {
+            queueModelLoad(app, defaultModel);
+        }
+    }
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -692,6 +820,13 @@ int main() {
         if (vw > 1 && vh > 1) {
             app.renderer.resize(vw, vh);
 
+            // Compute precise per-render-frame dt for frame-rate-independent SLERP.
+            double renderNow = glfwGetTime();
+            float  dt = static_cast<float>(renderNow - app.lastRenderTime);
+            app.lastRenderTime = renderNow;
+            // Clamp dt — avoid huge jump after a stall (e.g. window resize).
+            if (dt > 0.1f) dt = 0.1f;
+
             auto snap = app.sensor.latest();
             float ox, oy, oz;
             app.sensor.getAngleOffsets(ox, oy, oz);
@@ -699,7 +834,16 @@ int main() {
                                         snap.angY - oy,
                                         snap.angZ - oz);
 
-            unsigned int tex = app.renderer.render(app.latestEuler);
+            // Build target quaternion using the correct WitMotion ZYX convention.
+            // Head sensor mode allows per-axis inversion for any physical mounting.
+            const HeadSensorCfg& hc = app.headCfg;
+            app.targetQuat = witMotionQuat(
+                app.latestEuler.x, app.latestEuler.y, app.latestEuler.z,
+                hc.enabled && hc.invertRoll,
+                hc.enabled && hc.invertPitch,
+                hc.enabled && hc.invertYaw);
+
+            unsigned int tex = app.renderer.render(app.targetQuat, dt);
             // Flip V so the framebuffer renders right-side up inside ImGui.
             ImGui::Image((ImTextureID)(intptr_t)tex,
                          ImVec2(static_cast<float>(vw), static_cast<float>(vh)),
