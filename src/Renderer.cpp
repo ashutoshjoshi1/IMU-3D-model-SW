@@ -346,7 +346,7 @@ unsigned int Renderer::render(const glm::quat& targetQuat, float dt) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
     glViewport(0, 0, width_, height_);
     glEnable(GL_DEPTH_TEST);
-    glClearColor(0.07f, 0.08f, 0.11f, 1.0f);
+    glClearColor(clear_color_.r, clear_color_.g, clear_color_.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     const float aspect = static_cast<float>(width_) / static_cast<float>(height_);

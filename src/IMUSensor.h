@@ -43,8 +43,13 @@ public:
     IMUSensor& operator=(const IMUSensor&) = delete;
 
     bool open(const std::string& port, int baud, std::string& err);
+    // Start a synthetic JY901 stream instead of a serial port. The generated
+    // bytes are real WitMotion frames fed through the same parser, so the
+    // whole pipeline (parser, CSV, compass, renderer) runs without hardware.
+    bool openSimulated(std::string& err);
     void close();
     bool isOpen() const { return running_.load(); }
+    bool isSimulated() const { return simulated_.load(); }
 
     Snapshot latest() const;
 
@@ -65,6 +70,8 @@ public:
 
 private:
     void readerLoop();
+    void simulatorLoop();
+    void ingest(const uint8_t* data, int n);
     void parseBuffer();
     bool handleFrame(const uint8_t* frame);
     void writeCsvRow(const Snapshot& s);
@@ -72,6 +79,7 @@ private:
     SerialPort              port_;
     std::thread             reader_;
     std::atomic<bool>       running_{false};
+    std::atomic<bool>       simulated_{false};
 
     mutable std::mutex      stateMutex_;
     Snapshot                latest_;

@@ -48,6 +48,9 @@ public:
     // Snap the internal quaternion to identity (useful after zeroing angles).
     void reset_orientation() { currentQuat_ = glm::quat(1.0f, 0.0f, 0.0f, 0.0f); }
 
+    // Viewport background (linear 0..1 RGB). Set from the UI theme.
+    void set_clear_color(const glm::vec3& rgb) { clear_color_ = rgb; }
+
     int width()  const { return width_;  }
     int height() const { return height_; }
 
@@ -81,6 +84,7 @@ private:
     // Smoothed orientation state. SLERPed toward the caller's target each frame.
     glm::quat    currentQuat_{1.0f, 0.0f, 0.0f, 0.0f};
     float        smoothTau_ = 0.025f; // seconds — exponential time constant
+    glm::vec3    clear_color_{0.07f, 0.08f, 0.11f};
 
     unsigned int fbo_       = 0;
     unsigned int color_tex_ = 0;

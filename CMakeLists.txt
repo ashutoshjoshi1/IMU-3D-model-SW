@@ -110,6 +110,21 @@ else()
     message(STATUS "libcurl not found — reverse geocoding disabled")
 endif()
 
+# ---------- embedded UI fonts (Archivo, Inter, IBM Plex Mono; SIL OFL) ----------
+# Compiled into the executable so it runs without font files beside it.
+file(GLOB IMU3D_FONT_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/assets/fonts/*.ttf")
+set(IMU3D_FONTS_CPP "${CMAKE_BINARY_DIR}/generated/EmbeddedFonts.cpp")
+add_custom_command(
+    OUTPUT  "${IMU3D_FONTS_CPP}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DFONT_DIR=${CMAKE_SOURCE_DIR}/assets/fonts"
+            "-DOUT=${IMU3D_FONTS_CPP}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/EmbedFonts.cmake"
+    DEPENDS ${IMU3D_FONT_FILES} "${CMAKE_SOURCE_DIR}/cmake/EmbedFonts.cmake"
+    COMMENT "Embedding UI fonts"
+    VERBATIM
+)
+
 # ---------- application ----------
 set(IMU3D_SOURCES
     src/main.cpp
@@ -118,6 +133,8 @@ set(IMU3D_SOURCES
     src/Renderer.cpp
     src/ModelLoader.cpp
     src/Compass.cpp
+    src/Theme.cpp
+    "${IMU3D_FONTS_CPP}"
 )
 if(CURL_FOUND)
     list(APPEND IMU3D_SOURCES src/Geocoder.cpp)
@@ -125,6 +142,10 @@ endif()
 
 add_executable(imu3d ${IMU3D_SOURCES})
 target_include_directories(imu3d PRIVATE src)
+if(MSVC)
+    # Sources hold UTF-8 literals (degree sign, dashes); read them as UTF-8.
+    target_compile_options(imu3d PRIVATE /utf-8)
+endif()
 target_link_libraries(imu3d PRIVATE
     glfw
     glm::glm

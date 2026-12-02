@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Fonts are binary; never normalise them
+*.ttf binary

@@ -1,9 +1,12 @@
 #include "IMUSensor.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
+#include <random>
 #include <sstream>
 
 namespace {
@@ -57,6 +60,64 @@ std::string isoTimestamp() {
        << '.' << std::setw(3) << std::setfill('0') << ms.count();
     return ss.str();
 }
+
+// ---------- synthetic JY901 frame encoding (simulation mode) ----------
+
+constexpr double kSimPi = 3.14159265358979323846;
+
+inline int16_t toI16(double v) {
+    return static_cast<int16_t>(std::clamp(std::lround(v), -32768L, 32767L));
+}
+
+inline void putI16(uint8_t* p, int16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((static_cast<uint16_t>(v) >> 8) & 0xFF);
+}
+
+inline void putU32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+    p[2] = static_cast<uint8_t>(v >> 16);
+    p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+// Append one 11-byte WitMotion frame: 0x55, type, 8 data bytes, checksum.
+void appendFrame(std::vector<uint8_t>& out, uint8_t type, const uint8_t data[8]) {
+    uint8_t f[FRAME_LEN];
+    f[0] = FRAME_START;
+    f[1] = type;
+    std::memcpy(f + 2, data, 8);
+    uint32_t sum = 0;
+    for (int i = 0; i < 10; ++i) sum += f[i];
+    f[10] = static_cast<uint8_t>(sum & 0xFF);
+    out.insert(out.end(), f, f + FRAME_LEN);
+}
+
+void appendXYZT(std::vector<uint8_t>& out, uint8_t type,
+                int16_t x, int16_t y, int16_t z, int16_t t) {
+    uint8_t d[8];
+    putI16(d + 0, x);
+    putI16(d + 2, y);
+    putI16(d + 4, z);
+    putI16(d + 6, t);
+    appendFrame(out, type, d);
+}
+
+// Inverse of decodeCoord: degrees → signed ddmm.mmmmm × 1e7.
+int32_t encodeCoord(double deg) {
+    const double sign = deg < 0 ? -1.0 : 1.0;
+    const double mag  = std::fabs(deg);
+    const double whole = std::floor(mag);
+    const double minutes = (mag - whole) * 60.0;
+    const double raw = whole * 1e7 + minutes * 1e5;
+    return static_cast<int32_t>(sign * std::round(raw));
+}
+
+double wrap180(double d) {
+    d = std::fmod(d + 180.0, 360.0);
+    if (d < 0) d += 360.0;
+    return d - 180.0;
+}
 }  // namespace
 
 IMUSensor::IMUSensor()  = default;
@@ -74,8 +135,24 @@ bool IMUSensor::open(const std::string& port, int baud, std::string& err) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         latest_ = {};
     }
+    simulated_.store(false);
     running_.store(true);
     reader_ = std::thread([this] { readerLoop(); });
+    return true;
+}
+
+bool IMUSensor::openSimulated(std::string& /*err*/) {
+    close();
+    rawBytes_ = 0;
+    frames_   = 0;
+    buffer_.clear();
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        latest_ = {};
+    }
+    simulated_.store(true);
+    running_.store(true);
+    reader_ = std::thread([this] { simulatorLoop(); });
     return true;
 }
 
@@ -86,6 +163,7 @@ void IMUSensor::close() {
         reader_.join();
     }
     port_.close();
+    simulated_.store(false);
 }
 
 IMUSensor::Snapshot IMUSensor::latest() const {
@@ -154,9 +232,137 @@ void IMUSensor::readerLoop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             continue;
         }
-        rawBytes_.fetch_add(static_cast<uint64_t>(n));
-        buffer_.insert(buffer_.end(), chunk, chunk + n);
-        parseBuffer();
+        ingest(chunk, n);
+    }
+}
+
+void IMUSensor::ingest(const uint8_t* data, int n) {
+    rawBytes_.fetch_add(static_cast<uint64_t>(n));
+    buffer_.insert(buffer_.end(), data, data + n);
+    parseBuffer();
+}
+
+// Generates a smooth, physically consistent motion profile and encodes it as
+// WitMotion frames:
+//   - yaw turns continuously at 15 deg/s, pitch swings ±25°, roll ±15°
+//   - gyro is the analytic rate of those angles
+//   - accel is gravity rotated into the body frame
+//   - mag is a fixed earth field rotated into the body frame, built so the
+//     tilt-compensated compass heading agrees with the IMU-yaw source
+//   - GPS walks a 20 m circle at ~3.8 km/h around a fixed base point
+// IMU frames go out at 50 Hz, GPS frames at 1 Hz.
+void IMUSensor::simulatorLoop() {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    auto next = t0;
+    const auto period = std::chrono::milliseconds(20);  // 50 Hz
+
+    std::mt19937 rng(12345);
+    std::normal_distribution<double> noise(0.0, 1.0);
+
+    constexpr double kYawRate   = 15.0;           // deg/s
+    constexpr double kPitchAmp  = 25.0, kPitchPer = 7.0;  // deg, s
+    constexpr double kRollAmp   = 15.0, kRollPer  = 5.0;
+    constexpr double kMagHoriz  = 200.0;          // raw counts
+    constexpr double kMagVert   = 300.0;
+    constexpr double kBaseLat   = 51.4779;        // demo base point
+    constexpr double kBaseLon   = -0.0015;
+    constexpr double kWalkR     = 20.0;           // m
+    constexpr double kWalkPer   = 120.0;          // s
+    constexpr double kDeg2Rad   = kSimPi / 180.0;
+
+    int tick = 0;
+    std::vector<uint8_t> out;
+    out.reserve(128);
+
+    while (running_.load()) {
+        const double t = std::chrono::duration<double>(clock::now() - t0).count();
+        out.clear();
+
+        // Orientation (WitMotion convention: X=roll, Y=pitch, Z=yaw).
+        const double wP = 2.0 * kSimPi / kPitchPer;
+        const double wR = 2.0 * kSimPi / kRollPer;
+        const double roll  = kRollAmp  * std::sin(wR * t);
+        const double pitch = kPitchAmp * std::sin(wP * t);
+        const double yaw   = wrap180(kYawRate * t);
+
+        const double gx = kRollAmp  * wR * std::cos(wR * t);
+        const double gy = kPitchAmp * wP * std::cos(wP * t);
+        const double gz = kYawRate;
+
+        const double sr = std::sin(roll * kDeg2Rad),  cr = std::cos(roll * kDeg2Rad);
+        const double sp = std::sin(pitch * kDeg2Rad), cp = std::cos(pitch * kDeg2Rad);
+
+        // Gravity in body frame (g).
+        const double ax = -sp;
+        const double ay =  cp * sr;
+        const double az =  cp * cr;
+
+        // Earth field: level-frame components chosen so Compass's
+        // atan2(-Yh, Xh) yields the same heading as its IMU-yaw source (-yaw).
+        const double heading = -yaw * kDeg2Rad;
+        const double Xh =  kMagHoriz * std::cos(heading);
+        const double Yh = -kMagHoriz * std::sin(heading);
+        const double Zv =  kMagVert;
+        // Undo Compass's tilt compensation (Ry(pitch)·Rx(roll))ᵀ.
+        const double x1 =  Xh * cp - Zv * sp;
+        const double y1 =  Yh;
+        const double z1 =  Xh * sp + Zv * cp;
+        const double mx =  x1;
+        const double my =  y1 * cr + z1 * sr;
+        const double mz = -y1 * sr + z1 * cr;
+
+        const double tempC = 24.5 + 0.3 * std::sin(t / 30.0);
+        const int16_t tRaw = toI16(tempC * 100.0);
+
+        appendXYZT(out, 0x51,
+                   toI16((ax + 0.004 * noise(rng)) / 16.0 * 32768.0),
+                   toI16((ay + 0.004 * noise(rng)) / 16.0 * 32768.0),
+                   toI16((az + 0.004 * noise(rng)) / 16.0 * 32768.0), tRaw);
+        appendXYZT(out, 0x52,
+                   toI16((gx + 0.3 * noise(rng)) / 2000.0 * 32768.0),
+                   toI16((gy + 0.3 * noise(rng)) / 2000.0 * 32768.0),
+                   toI16((gz + 0.3 * noise(rng)) / 2000.0 * 32768.0), tRaw);
+        appendXYZT(out, 0x53,
+                   toI16(roll  / 180.0 * 32768.0),
+                   toI16(pitch / 180.0 * 32768.0),
+                   toI16(yaw   / 180.0 * 32768.0), 0);
+        appendXYZT(out, 0x54,
+                   toI16(mx + 1.5 * noise(rng)),
+                   toI16(my + 1.5 * noise(rng)),
+                   toI16(mz + 1.5 * noise(rng)), 0);
+
+        if (tick % 50 == 0) {
+            const double th = 2.0 * kSimPi * t / kWalkPer;
+            const double dn = kWalkR * std::cos(th);
+            const double de = kWalkR * std::sin(th);
+            const double lat = kBaseLat + dn / 111320.0;
+            const double lon = kBaseLon + de / (111320.0 * std::cos(kBaseLat * kDeg2Rad));
+            const double speedKmh = kWalkR * (2.0 * kSimPi / kWalkPer) * 3.6;
+            double course = std::fmod(th / kDeg2Rad + 90.0, 360.0);
+
+            uint8_t d[8];
+            putU32(d + 0, static_cast<uint32_t>(encodeCoord(lon)));
+            putU32(d + 4, static_cast<uint32_t>(encodeCoord(lat)));
+            appendFrame(out, 0x57, d);
+
+            putI16(d + 0, toI16(45.0 * 10.0));
+            putI16(d + 2, static_cast<int16_t>(static_cast<uint16_t>(std::lround(course * 100.0))));
+            putU32(d + 4, static_cast<uint32_t>(std::lround(speedKmh * 1000.0)));
+            appendFrame(out, 0x58, d);
+
+            putI16(d + 0, 9);      // satellites
+            putI16(d + 2, 160);    // PDOP 1.60
+            putI16(d + 4, 90);     // HDOP 0.90
+            putI16(d + 6, 130);    // VDOP 1.30
+            appendFrame(out, 0x5A, d);
+        }
+
+        ingest(out.data(), static_cast<int>(out.size()));
+        ++tick;
+
+        next += period;
+        std::this_thread::sleep_until(next);
     }
 }
 

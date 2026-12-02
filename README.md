@@ -20,6 +20,9 @@ a serial port (9600 baud by default), streams its telemetry, and drives a live
   (altitude / course / ground speed), `0x5A` (satellites + PDOP/HDOP/VDOP)
 - **Reverse geocoding** (optional) — one-click lookup that resolves the
   current fix to street / city / state / country via OpenStreetMap Nominatim
+- **Simulation mode** — a synthetic JY901 stream for working without hardware
+- **PanPilot-styled interface** — light and dark themes, fonts compiled into
+  the executable
 
 ## Build
 
@@ -29,6 +32,13 @@ a serial port (9600 baud by default), streams its telemetry, and drives a live
 - OpenGL 3.3 capable GPU
 - Internet access on first configure (CMake `FetchContent` pulls GLFW, GLAD,
   GLM, Dear ImGui, and — if libcurl is present — `nlohmann/json`)
+- Python 3 with `jinja2`, which GLAD2's code generator needs at build time.
+  If your Python lacks it, a build-local venv keeps it out of the global one:
+  ```bash
+  python -m venv build/pyenv
+  build/pyenv/bin/python -m pip install jinja2          # Windows: build\pyenv\Scripts\python.exe
+  cmake -S . -B build -DPython_EXECUTABLE=build/pyenv/bin/python
+  ```
 - Optional: `libcurl` development headers. macOS ships them; on Debian/Ubuntu
   `sudo apt install libcurl4-openssl-dev`. Without libcurl the app still builds
   and runs, just without the reverse-geocoding button.
@@ -55,16 +65,58 @@ build\bin\Release\imu3d.exe
 3. Confirm the baud rate matches the sensor (9600 is factory default).
 4. Press **Connect**. The cube starts tracking the sensor's orientation.
 5. Press **Zero orientation** to make the current pose the rest pose.
-6. Press **Start recording** to dump a timestamped CSV alongside the binary.
+6. Press **Start recording** to dump a timestamped CSV into the working folder.
+
+### Without hardware: simulation
+Press **Simulate (no hardware)** in the Connection card, or start with
+`imu3d --simulate`. The simulator emits real, checksummed WitMotion frames
+(0x51–0x54 at 50 Hz, GPS 0x57/0x58/0x5A at 1 Hz) and feeds them through the same
+parser as a serial port, so recording, the compass and the 3D view all behave as
+they would with a sensor:
+
+- yaw turns continuously at 15°/s, pitch swings ±25°, roll ±15°
+- gyro, accelerometer and magnetometer are physically consistent with that
+  motion, so the magnetometer and IMU-yaw compass sources agree
+- GPS walks a 20 m circle around a fixed demo point
+
+The header pill and Connection chip read **Simulation** (amber) so synthetic
+data is never mistaken for a live link.
+
+### Command-line flags
+| Flag | Effect |
+|------|--------|
+| `--simulate`, `--sim` | Start the synthetic stream at launch |
+| `--light` / `--dark` | Start in the light or dark theme (default dark) |
+
+## Interface
+The layout and visual language follow the PanPilot design system, implemented
+self-contained in `src/Theme.{h,cpp}`. Nothing links to PanPilot.
+
+- **Header band** — the viewer's mark and name, sensor, link, stream rate and
+  heading at a glance, the theme switch, and one status pill
+- **Left column** — Connection, Orientation, 3D model, Recording
+- **Centre** — the 3D view
+- **Right column** — Attitude tiles, Compass, Sensors table, GPS
+
+Colour carries state only (green running, amber busy or simulated, red
+failed), and state is always a dot plus a word. Archivo is used for titles,
+Inter for text and IBM Plex Mono for readings. The fonts live in `assets/fonts`
+under the SIL Open Font License (licence files alongside) and are compiled into
+the executable by `cmake/EmbedFonts.cmake`, so nothing needs installing. The
+UI scales with the monitor's display scaling.
 
 ## Project layout
 ```
 CMakeLists.txt          # FetchContent wiring + targets
+cmake/EmbedFonts.cmake  # Compiles assets/fonts/*.ttf into the executable
+assets/fonts/           # Archivo, Inter, IBM Plex Mono (SIL OFL)
 src/
-  main.cpp              # GLFW + ImGui shell, panels, render loop
+  main.cpp              # GLFW + ImGui shell, cards, render loop
+  Theme.{h,cpp}         # PanPilot tokens, type, cards, chips, tiles
   Renderer.{h,cpp}      # Offscreen FBO, cube + axes + model, shader program
   ModelLoader.{h,cpp}   # glTF/GLB scene graph → vertex/index buffers
-  IMUSensor.{h,cpp}     # Reader thread, JY901 frame parser, CSV writer
+  IMUSensor.{h,cpp}     # Reader thread, JY901 frame parser, simulator, CSV writer
+  Compass.{h,cpp}       # Tilt-compensated heading, calibration
   SerialPort.{h,cpp}    # Cross-platform serial wrapper (Win32 + POSIX)
 imu_sensor.py           # Original Python reference implementation
 ```
@@ -74,7 +126,7 @@ The app ships with a default colored cube, but any binary-glTF (`.glb`) or
 text glTF (`.gltf`) file can be dropped in at runtime:
 
 - **Drag and drop** a `.glb` or `.gltf` file onto the window, **or**
-- Paste its path into the **3D model** panel and press **Load** / Enter.
+- Paste its path into the **3D model** card and press **Load** / Enter.
 - Use **Reset to cube** to return to the default mesh.
 
 The loader flattens the default scene's node graph into a single vertex / index
